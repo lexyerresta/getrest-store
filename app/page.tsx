@@ -78,6 +78,8 @@ import Image from "next/image"
 import { useDotaAudio } from "@/hooks/useDotaAudio"
 import { DotaCursor } from "@/components/DotaCursor"
 import { SkinMarketTicker } from "@/components/SkinMarketTicker"
+import { buildCatalog, pickFlashSaleItems, storeDate, type PriceEntry } from "@/lib/catalog"
+import { pendingOrderKey, type PendingOrder } from "@/app/payment/PaymentResult"
 
 type Product = {
   id: string
@@ -94,12 +96,6 @@ type CartItem = Product & {
   cartQty: number
 }
 
-type PriceOverride = {
-  name: string
-  price: number
-  qty?: number
-  hero?: string
-}[]
 
 type SortOption = "price-high" | "price-low" | "name-asc" | "name-desc"
 
@@ -266,48 +262,23 @@ function MainContent() {
   const [timeLeft, setTimeLeft] = useState("")
   const [currentDate, setCurrentDate] = useState("")
 
-  // Initialize date on client side
+  // Initialize date on client side (store time zone, same as the checkout API)
   useEffect(() => {
-    const now = new Date()
-    setCurrentDate(now.toLocaleDateString('en-CA')) // YYYY-MM-DD
+    setCurrentDate(storeDate())
   }, [])
 
-  // Get 4 random items based on daily seed
-  const flashSaleItems = useMemo(() => {
-    if (products.length === 0 || !currentDate) return []
-
-    // Create seed from YYYY-MM-DD string (remove dashes)
-    const seedBase = parseInt(currentDate.replace(/-/g, ''))
-
-    let seed = seedBase;
-    const random = () => {
-      const a = 1664525;
-      const c = 1013904223;
-      const m = 4294967296;
-      seed = (a * seed + c) % m;
-      return seed / m;
-    };
-
-    const shuffled = [...products]
-    for (let i = shuffled.length - 1; i > 0; i--) {
-      const j = Math.floor(random() * (i + 1));
-      [shuffled[i], shuffled[j]] = [shuffled[j], shuffled[i]];
-    }
-
-    return shuffled.slice(0, 4).map(item => ({
-      ...item,
-      originalPrice: item.price,
-      price: Math.floor(item.price * 0.89), // 11% discount
-      isFlashSale: true
-    }))
-  }, [products, currentDate])
+  // 4 items picked by a daily seed; the checkout API uses the same function
+  const flashSaleItems = useMemo(
+    () => pickFlashSaleItems(products, currentDate),
+    [products, currentDate]
+  )
 
   // Countdown Timer
   useEffect(() => {
     const updateTimeAndDate = () => {
       const now = new Date()
       // Check if DATE explicitly changed to trigger refresh
-      const todayStr = now.toLocaleDateString('en-CA')
+      const todayStr = storeDate(now)
 
       if (todayStr !== currentDate && currentDate !== "") {
         setCurrentDate(todayStr)
@@ -340,20 +311,8 @@ function MainContent() {
   useEffect(() => {
     const fetchData = async () => {
       const priceRes = await fetch("/prices.json");
-      const priceData: PriceOverride = await priceRes.json();
-
-      const merged: Product[] = priceData.map((item) => ({
-        id: item.name,
-        name: item.name,
-        hero: item.hero ?? null,
-        icon: null,
-        qty: item.qty ?? 0,
-        price: item.price,
-      }));
-
-      const sorted = merged.sort((a, b) => b.price - a.price);
-
-      const filtered = sorted.filter((item) => item.price > 0 && item.qty > 0);
+      const priceData: PriceEntry[] = await priceRes.json();
+      const filtered: Product[] = buildCatalog(priceData);
       setProducts(filtered);
       setIsLoading(false);
     };
@@ -683,60 +642,56 @@ function MainContent() {
 
   const cartCount = cart.reduce((sum, item) => sum + item.cartQty, 0)
 
-  const checkoutWhatsApp = () => {
-    const selectedItems = cart.filter(item => selectedIds.includes(item.id))
+  const [isCheckingOut, setIsCheckingOut] = useState(false)
 
-    if (selectedItems.length === 0) {
+  // Pay with QRIS through SumoPod: the server prices the order and returns a payment page URL
+  const checkoutQris = async (items: { id: string; qty: number }[]) => {
+    if (items.length === 0) {
       addToast("Please select items to checkout!", "info")
       return
     }
+    if (isCheckingOut) return
+    setIsCheckingOut(true)
 
-    const itemsList = selectedItems.map(rawItem => {
-      // DYNAMIC PRICE LOOKUP
-      const flashItem = flashSaleItems.find(f => f.id === rawItem.id)
-      const item = flashItem
-        ? { ...rawItem, price: flashItem.price, originalPrice: flashItem.originalPrice, isFlashSale: true }
-        // Logic to revert: if cart item HAS originalPrice stored but is NOT in flash sale anymore
-        // we should revert to originalPrice.
-        : { ...rawItem, price: rawItem.originalPrice || rawItem.price, isFlashSale: false, originalPrice: undefined }
+    try {
+      const res = await fetch("/api/checkout", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ items }),
+      })
+      const data = await res.json()
 
-      const priceStr = item.originalPrice && item.originalPrice > item.price
-        ? `~${formatRupiah(item.originalPrice * item.cartQty)}~ ${formatRupiah(item.price * item.cartQty)}`
-        : `(${formatRupiah(item.price * item.cartQty)})`
+      if (!res.ok) {
+        addToast(data.error || "Checkout gagal, coba lagi.", "error")
+        play("error")
+        setIsCheckingOut(false)
+        return
+      }
 
-      const namePrefix = item.isFlashSale ? "[FLASH SALE] " : ""
+      const pending: PendingOrder = {
+        orderId: data.orderId,
+        amount: data.amount,
+        lines: data.lines,
+        itemIds: items.map(i => i.id),
+      }
+      localStorage.setItem(pendingOrderKey(data.orderId), JSON.stringify(pending))
+      window.location.href = data.paymentUrl
+    } catch {
+      addToast("Koneksi bermasalah, coba lagi.", "error")
+      play("error")
+      setIsCheckingOut(false)
+    }
+  }
 
-      return `${item.cartQty}x ${namePrefix}${item.name} ${priceStr}`
-    }).join('\n')
-
-    const message = `Halo GetRest Store! Saya ingin memesan:\n\n${itemsList}\n\nTotal: ${formatRupiah(cartTotal)}\n\nMohon dicek apakah stok tersedia? Terima kasih!`
-
-    const whatsappUrl = `https://wa.me/6281388883983?text=${encodeURIComponent(message)}`
-    window.open(whatsappUrl, "_blank")
+  const checkoutCart = () => {
+    const selectedItems = cart.filter(item => selectedIds.includes(item.id))
+    checkoutQris(selectedItems.map(item => ({ id: item.id, qty: item.cartQty })))
   }
 
   const handleBuyNow = (rawProduct: Product, event?: React.MouseEvent) => {
     event?.stopPropagation()
     play("coins")
-
-    // DYNAMIC PRICE CHECK FOR BUY NOW
-    // Even if clicking from a list, we double check active flash sale status
-    const flashItem = flashSaleItems.find(f => f.id === rawProduct.id)
-    const product = flashItem
-      ? { ...rawProduct, price: flashItem.price, originalPrice: flashItem.originalPrice, isFlashSale: true }
-      : rawProduct
-
-    // Direct WhatsApp link for single item
-    const priceStr = product.originalPrice && product.originalPrice > product.price
-      ? `~${formatRupiah(product.originalPrice)}~ ${formatRupiah(product.price)}`
-      : `(${formatRupiah(product.price)})`
-
-    const namePrefix = product.isFlashSale ? "[FLASH SALE ⚡] " : ""
-
-    const message = `Halo GetRest Store! Saya ingin membeli langsung:\n\n1x ${namePrefix}${product.name} ${priceStr}\n\nMohon dicek apakah stok tersedia? Terima kasih!`
-
-    const whatsappUrl = `https://wa.me/6281388883983?text=${encodeURIComponent(message)}`
-    window.open(whatsappUrl, "_blank")
+    checkoutQris([{ id: rawProduct.id, qty: 1 }])
   }
 
   const handleShare = async (rawProduct: Product) => {
@@ -1463,12 +1418,12 @@ function MainContent() {
                     <span className="text-2xl font-black text-slate-900 dark:text-white">{formatRupiah(cartTotal)}</span>
                   </div>
                   <button
-                    onClick={checkoutWhatsApp}
-                    disabled={selectedIds.length === 0}
-                    className="w-full py-3.5 bg-[#25D366] hover:bg-[#20bd5a] disabled:bg-slate-300 disabled:cursor-not-allowed dark:disabled:bg-slate-700 text-white font-bold text-lg rounded-xl shadow-lg shadow-green-500/20 active:scale-95 transition-transform flex items-center justify-center gap-2"
+                    onClick={checkoutCart}
+                    disabled={selectedIds.length === 0 || isCheckingOut}
+                    className="w-full py-3.5 bg-orange-500 hover:bg-orange-600 disabled:bg-slate-300 disabled:cursor-not-allowed dark:disabled:bg-slate-700 text-white font-bold text-lg rounded-xl shadow-lg shadow-orange-500/20 active:scale-95 transition-transform flex items-center justify-center gap-2"
                   >
-                    <MessageCircle size={20} />
-                    Checkout via WhatsApp
+                    <Zap size={20} />
+                    {isCheckingOut ? "Membuat pembayaran..." : "Bayar dengan QRIS"}
                   </button>
                 </div>
               )}
