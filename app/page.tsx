@@ -436,11 +436,6 @@ function MainContent() {
     }
   }, [])
 
-  // Clean up selectedIds when cart items are removed
-  useEffect(() => {
-    setSelectedIds(prev => prev.filter(id => cart.some(item => item.id === id)))
-  }, [cart])
-
   // Save cart to localStorage
   useEffect(() => {
     localStorage.setItem('cart', JSON.stringify(cart))
@@ -643,6 +638,14 @@ function MainContent() {
   const cartCount = cart.reduce((sum, item) => sum + item.cartQty, 0)
 
   const [isCheckingOut, setIsCheckingOut] = useState(false)
+
+  // Coming back from the payment page with the browser's Back button can restore this page
+  // from the back/forward cache with the button still in its loading state.
+  useEffect(() => {
+    const onPageShow = () => setIsCheckingOut(false)
+    window.addEventListener("pageshow", onPageShow)
+    return () => window.removeEventListener("pageshow", onPageShow)
+  }, [])
 
   // Pay with QRIS through SumoPod: the server prices the order and returns a payment page URL
   const checkoutQris = async (items: { id: string; qty: number }[]) => {
